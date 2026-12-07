@@ -814,7 +814,7 @@ impl Connection<'_> {
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
-                            if !conn.send_logon_response_and_keep_alive().await {
+                            if !conn.send_logon_response_and_keep_alive(true).await {
                                 break;
                             }
                             if conn.port_forward_socket.is_some() {
@@ -1944,9 +1944,13 @@ impl Connection<'_> {
 
     // Returns whether this connection should be kept alive.
     // `true` does not necessarily mean authorization succeeded (e.g. REQUIRE_2FA case).
-    async fn send_logon_response_and_keep_alive(&mut self) -> bool {
+    async fn send_logon_response_and_keep_alive(&mut self, local_approval: bool) -> bool {
         if self.authorized {
             return true;
+        }
+        // On Windows, only the local connection manager may approve a new session.
+        if cfg!(windows) && !local_approval {
+            return false;
         }
         if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
@@ -3185,7 +3189,8 @@ impl Connection<'_> {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+            if cfg!(windows)
+                || (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3204,7 +3209,7 @@ impl Connection<'_> {
                 }
                 return true;
             } else if self.is_recent_session(false) {
-                if !self.send_logon_response_and_keep_alive().await {
+                if !self.send_logon_response_and_keep_alive(false).await {
                     return false;
                 }
                 self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
@@ -3233,7 +3238,7 @@ impl Connection<'_> {
                     if !self.begin_trusted_device().await {
                         return false;
                     }
-                    if !self.send_logon_response_and_keep_alive().await {
+                    if !self.send_logon_response_and_keep_alive(false).await {
                         return false;
                     }
                     self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
@@ -3259,7 +3264,7 @@ impl Connection<'_> {
                             attempt.enroll = tfa.trust_this_device;
                         }
                         raii::AuthedConnID::set_session_2fa(self.session_key());
-                        if !self.send_logon_response_and_keep_alive().await {
+                        if !self.send_logon_response_and_keep_alive(false).await {
                             return false;
                         }
                         self.try_start_cm(
@@ -3291,6 +3296,11 @@ impl Connection<'_> {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+            if cfg!(windows) {
+                self.send_login_error_before_close("Local approval is required for a new connection")
+                    .await;
+                return false;
+            }
             #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(lr) = _s.lr.clone().take() {
@@ -3320,7 +3330,7 @@ impl Connection<'_> {
                             self.from_switch = true;
                             self.trusted_device = None;
                             self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::SwitchSides);
-                            if !self.send_logon_response_and_keep_alive().await {
+                            if !self.send_logon_response_and_keep_alive(false).await {
                                 return false;
                             }
                             self.try_start_cm(
