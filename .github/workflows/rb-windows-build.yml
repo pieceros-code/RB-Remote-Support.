@@ -108,15 +108,32 @@ jobs:
   windows-x64:
     needs: [bridge, topmost-window]
     runs-on: windows-2022
+    env:
+      RB_BUILD_ROOT: C:/rb-build
+    defaults:
+      run:
+        working-directory: C:/rb-build
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-          submodules: recursive
+      - name: Fetch the dispatched commit into a Windows-safe path
+        shell: pwsh
+        working-directory: C:/
+        run: |
+          New-Item -ItemType Directory -Path $env:RB_BUILD_ROOT | Out-Null
+          git -C $env:RB_BUILD_ROOT init
+          if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
+          git -C $env:RB_BUILD_ROOT remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          if ($LASTEXITCODE -ne 0) { throw 'git remote add failed' }
+          git -C $env:RB_BUILD_ROOT fetch --depth=1 origin $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch the dispatched commit' }
+          git -C $env:RB_BUILD_ROOT checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git checkout failed' }
+          if ((git -C $env:RB_BUILD_ROOT rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected checkout SHA' }
+          git -C $env:RB_BUILD_ROOT submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw 'Submodule checkout failed' }
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: rb-flutter-bridge
-          path: .
+          path: C:/rb-build
       - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
         with:
           version: ${{ env.LLVM_VERSION }}
@@ -141,7 +158,7 @@ jobs:
           flutter_root=$(dirname "$(dirname "$(command -v flutter)")")
           git -C "$flutter_root" apply "$(pwd)/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
       - name: Resolve locked Dart dependencies
-        working-directory: flutter
+        working-directory: C:/rb-build/flutter
         run: flutter pub get --enforce-lockfile
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
@@ -188,7 +205,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: topmostwindow-artifacts-x64
-          path: rustdesk
+          path: C:/rb-build/rustdesk
       - name: Build portable EXE with RB resources
         shell: bash
         run: |
@@ -227,6 +244,6 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: rb-remote-support-windows-x64-test
-          path: dist/
+          path: C:/rb-build/dist/
           if-no-files-found: error
           retention-days: 7
