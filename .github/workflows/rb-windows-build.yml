@@ -1,0 +1,232 @@
+name: RB Remote Support Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - rb-support-v1
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.24.5"
+  LLVM_VERSION: "15.0.6"
+  RUST_VERSION: "1.75"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: clear
+
+jobs:
+  consent:
+    if: github.ref == 'refs/heads/rb-support-v1'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Block known unattended authorization paths
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          source = Path("src/server/connection.rs").read_text(encoding="utf-8")
+          callers = re.findall(r"\b(self|conn)\.send_logon_response_and_keep_alive\s*\(\s*([^)]*?)\s*\)", source)
+          local_approval = re.search(
+              r"ipc::Data::Authorize\s*=>\s*\{[^{}]*\bconn\.send_logon_response_and_keep_alive\s*\(true\)",
+              source,
+          )
+          windows_guard = re.search(
+              r"async fn send_logon_response_and_keep_alive\([^)]*local_approval: bool\)[^{]*\{"
+              r"\s*if self\.authorized\s*\{\s*return true;\s*\}\s*(?://[^\n]*\n\s*)?"
+              r"if cfg!\(windows\) && !local_approval\s*\{\s*return false;\s*\}",
+              source,
+          )
+          window_prompt = re.search(
+              r"if cfg!\(windows\)\s*\|\|\s*\(password::approve_mode\(\) == ApproveMode::Click",
+              source,
+          )
+          if (
+              not local_approval
+              or not windows_guard
+              or not window_prompt
+              or [call for call in callers if call[1] != "false"] != [("conn", "true")]
+          ):
+              raise SystemExit("RB portable upload blocked: review local consent enforcement.")
+          PY
+
+  bridge:
+    needs: consent
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install bridge prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: "3.22.3"
+      - name: Generate Flutter Rust bridge
+        shell: bash
+        run: |
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rb-flutter-bridge
+          if-no-files-found: error
+          path: |
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+            flutter/lib/generated_bridge.dart
+            flutter/lib/generated_bridge.freezed.dart
+
+  topmost-window:
+    needs: consent
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  windows-x64:
+    needs: [bridge, topmost-window]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: rb-flutter-bridge
+          path: .
+      - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: ${{ env.LLVM_VERSION }}
+      - uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          # The `main` release is re-uploaded in place: a new engine needs its hash here.
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch Flutter dropdown filtering
+        shell: bash
+        run: |
+          flutter_root=$(dirname "$(dirname "$(command -v flutter)")")
+          git -C "$flutter_root" apply "$(pwd)/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+      - name: Resolve locked Dart dependencies
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+      - name: Install native dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build Windows x64 payload
+        shell: pwsh
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { throw "build.py failed" }
+          Move-Item ./flutter/build/windows/x64/runner/Release ./rustdesk
+          if (!(Test-Path ./rustdesk/rustdesk.exe)) { throw "Windows payload missing rustdesk.exe" }
+
+          function Get-VerifiedArchive($Url, $File, $Sha256) {
+            Invoke-WebRequest -Uri $Url -OutFile $File
+            if ((Get-FileHash $File -Algorithm SHA256).Hash -ne $Sha256) {
+              throw "SHA-256 mismatch for $File"
+            }
+            Expand-Archive -LiteralPath $File -DestinationPath .
+          }
+
+          Get-VerifiedArchive 'https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip' 'usbmmidd_v2.zip' '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51'
+          Remove-Item usbmmidd_v2/Win32 -Recurse
+          Remove-Item usbmmidd_v2/deviceinstaller64.exe, usbmmidd_v2/deviceinstaller.exe, usbmmidd_v2/usbmmidd.bat
+          Move-Item usbmmidd_v2 ./rustdesk
+
+          Get-VerifiedArchive 'https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip' 'rustdesk_printer_driver_v4-1.4.zip' 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
+          Get-VerifiedArchive 'https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip' 'printer_driver_adapter.zip' 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
+          New-Item -ItemType Directory ./rustdesk/drivers
+          Move-Item ./rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+          Move-Item ./printer_driver_adapter.dll ./rustdesk
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: topmostwindow-artifacts-x64
+          path: rustdesk
+      - name: Build portable EXE with RB resources
+        shell: bash
+        run: |
+          test -f res/icon.ico
+          test -f rustdesk/WindowInjection.dll
+          runner_resource=$(find flutter/build/windows/x64 -name Runner.res -print -quit)
+          test -n "$runner_resource"
+          cp "$runner_resource" libs/portable/Runner.res
+          sed -i '/dpiAware/d' res/manifest.xml
+          (
+            cd libs/portable
+            python -m pip install -r requirements.txt
+            python generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe -t x86_64-pc-windows-msvc
+          )
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/rustdesk-portable-packer.exe dist/RB-Remote-Support-Windows-x64.exe
+      - name: Attach source, license and SHA-256
+        shell: bash
+        run: |
+          cp LICENCE dist/
+          git ls-files --recurse-submodules -z > "$RUNNER_TEMP/rb-source-files"
+          for file in src/bridge_generated.rs src/bridge_generated.io.rs flutter/lib/generated_bridge.dart flutter/lib/generated_bridge.freezed.dart; do
+            test -f "$file"
+            if ! git ls-files --error-unmatch "$file" >/dev/null 2>&1; then
+              printf '%s\0' "$file" >> "$RUNNER_TEMP/rb-source-files"
+            fi
+          done
+          tar --null -czf dist/RB-Remote-Support-source.tar.gz -T "$RUNNER_TEMP/rb-source-files"
+          {
+            git rev-parse HEAD
+            git submodule status --recursive
+            printf '%s\n' 'WindowInjection: https://github.com/rustdesk-org/RustDeskTempTopMostWindow/tree/ecd8d6a139eee76845ea66423fb739af450fda90'
+          } > dist/SOURCE-REVISIONS.txt
+          (cd dist && sha256sum ./*.exe ./*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - name: Upload Windows x64 test artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rb-remote-support-windows-x64-test
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
