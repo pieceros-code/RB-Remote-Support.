@@ -3,17 +3,8 @@ name: RB Remote Support Windows x64
 on:
   workflow_dispatch:
   push:
-    branches: [rb-support-v1]
-    paths:
-      - .github/workflows/rb-windows-build.yml
-      - src/**
-      - flutter/**
-      - res/**
-      - libs/**
-      - Cargo.lock
-      - Cargo.toml
-      - build.py
-      - vcpkg.json
+    branches:
+      - rb-support-v1
 
 permissions:
   contents: read
