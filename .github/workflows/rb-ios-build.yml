@@ -1,0 +1,190 @@
+name: RB Remote Support iOS ARM64 test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - rb-support-ios-test
+
+permissions:
+  contents: read
+
+# Version settings and native library build follow the upstream RustDesk 1.5.4 iOS job.
+env:
+  FLUTTER_VERSION: '3.24.5'
+  RUST_VERSION: '1.75'
+  VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+  VCPKG_BINARY_SOURCES: clear
+
+jobs:
+  generate-bridge:
+    if: github.ref == 'refs/heads/rb-support-ios-test'
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  ios-arm64-test:
+    if: github.ref == 'refs/heads/rb-support-ios-test'
+    needs: generate-bridge
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify iOS test configuration
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          info = plistlib.loads(Path('flutter/ios/Runner/Info.plist').read_bytes())
+          assert info['CFBundleDisplayName'] == 'RB Support'
+          assert info['CFBundleName'] == 'RB Remote Support'
+          project = Path('flutter/ios/Runner.xcodeproj/project.pbxproj').read_text(encoding='utf-8')
+          assert project.count('PRODUCT_BUNDLE_IDENTIFIER = gr.mpaglanis.rbsupport.ios;') == 3
+          assert 'HZF9JMC8YN' not in project
+          assert plistlib.loads(Path('flutter/ios/Runner/Runner.entitlements').read_bytes()) == {}
+          print('Expected RB iOS test configuration present.')
+          PY
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install native build dependencies
+        run: brew install nasm yasm
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          cd "$(dirname "$(dirname "$(command -v flutter)")")"
+          git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Build ARM64 iOS dependencies
+        shell: bash
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"; then
+            find "$VCPKG_ROOT" -name '*.log' -type f | while IFS= read -r log; do
+              printf '\n=== %s ===\n' "$log"
+              tail -n 150 "$log" || true
+            done
+            exit 1
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios
+          components: rustfmt
+
+      - name: Restore Flutter bridge
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Build native iOS ARM64 library
+        shell: bash
+        run: |
+          cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+          test -s target/aarch64-apple-ios/release/liblibrustdesk.a
+
+      - name: Resolve Flutter packages using the lockfile
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build iPhone and iPad device app without distribution signing
+        working-directory: flutter
+        shell: bash
+        run: flutter build ios --release --no-codesign
+
+      - name: Verify and package unsigned test IPA
+        shell: bash
+        run: |
+          APP="$GITHUB_WORKSPACE/flutter/build/ios/iphoneos/Runner.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          mkdir -p dist
+          python3 - "$APP" <<'PY' > dist/IPA-METADATA.txt
+          from pathlib import Path
+          import plistlib, subprocess, sys
+          app = Path(sys.argv[1])
+          info = plistlib.loads((app / 'Info.plist').read_bytes())
+          assert info['CFBundleIdentifier'] == 'gr.mpaglanis.rbsupport.ios'
+          assert info['CFBundleDisplayName'] == 'RB Support'
+          assert set(info['UIDeviceFamily']) == {1, 2}, info.get('UIDeviceFamily')
+          executable = app / info['CFBundleExecutable']
+          assert executable.is_file()
+          arch = subprocess.check_output(['xcrun', 'lipo', '-archs', str(executable)], text=True).strip()
+          assert 'arm64' in arch.split(), arch
+          for key in ('CFBundleIdentifier', 'CFBundleDisplayName', 'CFBundleShortVersionString', 'CFBundleVersion', 'UIDeviceFamily', 'MinimumOSVersion'):
+              print(f'{key}: {info.get(key)}')
+          print(f'Architecture: {arch}')
+          print('No distribution signing requested. Personal provisioning still required.')
+          PY
+          cat dist/IPA-METADATA.txt
+          if test -f "$APP/embedded.mobileprovision"; then
+            echo 'Unexpected provisioning profile in test build' >&2
+            exit 1
+          fi
+          # Flutter --no-codesign builds the .app but does not export a signed IPA.
+          # Package the device app in the standard IPA Payload layout for later signing.
+          PACKAGE_DIR="$(mktemp -d "$RUNNER_TEMP/rb-ios-package.XXXXXX")"
+          mkdir -p "$PACKAGE_DIR/Payload"
+          /usr/bin/ditto "$APP" "$PACKAGE_DIR/Payload/Runner.app"
+          /usr/bin/ditto -c -k --keepParent "$PACKAGE_DIR/Payload" "$GITHUB_WORKSPACE/dist/RB-Remote-Support-iOS-arm64-unsigned-test.ipa"
+          unzip -tq dist/RB-Remote-Support-iOS-arm64-unsigned-test.ipa
+          unzip -Z1 dist/RB-Remote-Support-iOS-arm64-unsigned-test.ipa > "$RUNNER_TEMP/rb-ipa-contents.txt"
+          grep -Fx 'Payload/Runner.app/Info.plist' "$RUNNER_TEMP/rb-ipa-contents.txt"
+          grep -Fx 'Payload/Runner.app/Runner' "$RUNNER_TEMP/rb-ipa-contents.txt"
+
+      - name: Attach source, license and SHA-256
+        shell: bash
+        run: |
+          cp LICENCE dist/
+          python3 - <<'PY'
+          import os, subprocess, tarfile
+          from pathlib import Path
+          paths = {os.fsdecode(p) for p in subprocess.check_output(['git', 'ls-files', '--recurse-submodules', '-z']).split(b'\0') if p}
+          paths.update([
+              'src/bridge_generated.rs', 'src/bridge_generated.io.rs',
+              'flutter/lib/generated_bridge.dart', 'flutter/lib/generated_bridge.freezed.dart',
+              'flutter/macos/Runner/bridge_generated.h', 'flutter/ios/Runner/bridge_generated.h',
+          ])
+          with tarfile.open('dist/RB-Remote-Support-iOS-source.tar.gz', 'w:gz') as archive:
+              for name in sorted(paths):
+                  path = Path(name)
+                  if not (path.is_file() or path.is_symlink()):
+                      raise RuntimeError(f'Missing source file: {name}')
+                  archive.add(name, arcname=name, recursive=False)
+          PY
+          {
+            git rev-parse HEAD
+            git submodule status --recursive
+            printf '%s\n' 'iOS ARM64 controller test. Personal signing and provisioning not performed by CI.'
+            printf '%s\n' 'Runtime compatibility and distribution review pending.'
+          } > dist/SOURCE-REVISIONS.txt
+          (cd dist && shasum -a 256 ./*.ipa ./*.tar.gz > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Upload unsigned test artifact (no public GitHub release)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rb-remote-support-ios-arm64-test
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
