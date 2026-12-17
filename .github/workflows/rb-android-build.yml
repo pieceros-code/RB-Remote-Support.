@@ -1,0 +1,211 @@
+name: RB Remote Support Android ARM64 test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - rb-support-mobile-test
+
+permissions:
+  contents: read
+
+# Build versions follow the upstream RustDesk 1.5.4 Android workflow.
+env:
+  RUST_VERSION: '1.75'
+  CARGO_NDK_VERSION: '3.1.2'
+  ANDROID_FLUTTER_VERSION: '3.24.5'
+  NDK_VERSION: 'r28c'
+  VCPKG_COMMIT_ID: '9e593bb18ea69cc5095e012465dcd675a822ed0d'
+  VCPKG_BINARY_SOURCES: clear
+
+jobs:
+  generate-bridge:
+    if: github.ref == 'refs/heads/rb-support-mobile-test'
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  android-arm64-test:
+    if: github.ref == 'refs/heads/rb-support-mobile-test'
+    needs: generate-bridge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Verify controller-only source restrictions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          ffi = Path('src/flutter_ffi.rs').read_text(encoding='utf-8')
+          mediator = Path('src/rendezvous_mediator.rs').read_text(encoding='utf-8')
+          assert re.search(r'#\[cfg\(target_os = "android"\)\]\s*\{\s*config::HARD_SETTINGS\s*\.write\(\)\s*\.unwrap\(\)\s*\.insert\("conn-type"\.into\(\),\s*"outgoing"\.into\(\)\)', ffi)
+          assert 'if cfg!(target_os = "android") || config::is_outgoing_only() {' in mediator
+          gradle = Path('flutter/android/app/build.gradle').read_text(encoding='utf-8')
+          assert 'applicationId "gr.mpaglanis.rbsupport"' in gradle
+          print('Expected RB controller-only changes present. Runtime testing still required.')
+          PY
+
+      - name: Check JNI natives are in ffi.FFI
+        shell: bash
+        run: |
+          bad=0
+          grep -rnE --include='*.rs' 'fn Java_' src libs | grep -v 'fn Java_ffi_FFI_' && bad=1
+          grep -rl --include='*.kt' 'external fun' flutter/android \
+            | grep -vx 'flutter/android/app/src/main/kotlin/ffi.kt' && bad=1
+          grep -rn --include='*.rs' 'com/carriez' src libs && bad=1
+          if [ "$bad" = 1 ]; then
+            echo 'Unexpected Android JNI package reference'
+            exit 1
+          fi
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake curl gcc-multilib git g++ g++-multilib \
+            libayatana-appindicator3-dev libasound2-dev libc6-dev \
+            libclang-dev libunwind-dev libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev \
+            libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxdo-dev libxfixes-dev llvm-dev nasm ninja-build \
+            openjdk-17-jdk-headless pkg-config tree wget unzip
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          cd "$(dirname "$(dirname "$(command -v flutter)")")"
+          git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+
+      - name: Resolve Flutter packages using the lockfile
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Build ARM64 dependencies
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: bash
+        run: ./flutter/build_android_deps.sh arm64-v8a
+
+      - name: Restore Flutter bridge
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt
+          targets: aarch64-linux-android
+
+      - name: Build native ARM64 library
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: bash
+        run: |
+          cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+          ./flutter/ndk_arm64.sh
+          JNI=flutter/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$JNI"
+          cp target/aarch64-linux-android/release/liblibrustdesk.so "$JNI/librustdesk.so"
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JNI/"
+
+      - name: Build test APK using Android debug signing
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        shell: bash
+        run: |
+          export PATH="$JAVA_HOME/bin:$PATH"
+          # Same temporary signing configuration used by upstream for testing.
+          sed -i 's/signingConfigs.release/signingConfigs.debug/g' flutter/android/app/build.gradle
+          sed -i 's/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g' flutter/android/gradle.properties
+          (cd flutter && flutter build apk --release --target-platform android-arm64 --split-per-abi)
+          mkdir -p dist
+          cp flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/RB-Remote-Support-Android-arm64-test.apk
+
+      - name: Verify APK package, architecture and signature
+        shell: bash
+        run: |
+          APK="$GITHUB_WORKSPACE/dist/RB-Remote-Support-Android-arm64-test.apk"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="$(find "$SDK/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          test -x "$BUILD_TOOLS/apksigner"
+          test -x "$BUILD_TOOLS/aapt"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" > dist/APK-SIGNATURE.txt
+          cat dist/APK-SIGNATURE.txt
+          "$BUILD_TOOLS/aapt" dump badging "$APK" > dist/APK-METADATA.txt
+          grep -F "package: name='gr.mpaglanis.rbsupport'" dist/APK-METADATA.txt
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/rb-apk-contents.txt"
+          grep -Fx 'lib/arm64-v8a/librustdesk.so' "$RUNNER_TEMP/rb-apk-contents.txt"
+          grep -Fx 'lib/arm64-v8a/libflutter.so' "$RUNNER_TEMP/rb-apk-contents.txt"
+          grep -Fx 'lib/arm64-v8a/libc++_shared.so' "$RUNNER_TEMP/rb-apk-contents.txt"
+
+      - name: Attach source, licenses and SHA-256
+        shell: bash
+        run: |
+          cp LICENCE dist/
+          git ls-files --recurse-submodules -z > "$RUNNER_TEMP/rb-android-source-files"
+          for file in src/bridge_generated.rs src/bridge_generated.io.rs flutter/lib/generated_bridge.dart flutter/lib/generated_bridge.freezed.dart flutter/macos/Runner/bridge_generated.h flutter/ios/Runner/bridge_generated.h; do
+            test -f "$file"
+            printf '%s\0' "$file" >> "$RUNNER_TEMP/rb-android-source-files"
+          done
+          sort -zu "$RUNNER_TEMP/rb-android-source-files" > "$RUNNER_TEMP/rb-android-source-files-sorted"
+          tar --null -T "$RUNNER_TEMP/rb-android-source-files-sorted" -czf dist/RB-Remote-Support-Android-source.tar.gz
+          {
+            git rev-parse HEAD
+            git submodule status --recursive
+            printf '%s\n' 'ARM64 Android controller-only test; release-mode app with CI debug signing.'
+            printf '%s\n' 'Not a public release. Runtime tests and distribution review pending.'
+          } > dist/SOURCE-REVISIONS.txt
+          (cd dist && sha256sum ./*.apk ./*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload test artifact (no public GitHub release)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rb-remote-support-android-arm64-test
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
