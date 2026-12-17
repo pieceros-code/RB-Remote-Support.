@@ -57,6 +57,11 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     }
     #[cfg(target_os = "android")]
     {
+        config::HARD_SETTINGS
+            .write()
+            .unwrap()
+            .insert("conn-type".into(), "outgoing".into());
+
         // flexi_logger can't work when android_logger initialized.
         #[cfg(debug_assertions)]
         android_logger::init_once(
