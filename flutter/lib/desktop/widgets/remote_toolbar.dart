@@ -997,7 +997,11 @@ class _MonitorCycle {
     final t = total;
     if (t < 2) return;
     final from = _inRange ? _current : -1;
-    final target = (from + 1) % t;
+    select((from + 1) % t);
+  }
+
+  void select(int target) {
+    if (target < 0 || target >= total || target == _current) return;
     final isChooseDisplayToOpenInNewWindow = _pi.isSupportMultiDisplay &&
         bind.sessionGetDisplaysAsIndividualWindows(sessionId: ffi.sessionId) ==
             'Y';
@@ -3593,7 +3597,11 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
       children: [
         _buildDraggable(context),
         Obx(() => collapse.isTrue
-            ? _MinimizedMonitorSwitchButton(id: widget.id, ffi: widget.ffi)
+            ? _MinimizedMonitorSwitchButton(
+                id: widget.id,
+                ffi: widget.ffi,
+                isHorizontal: widget.isHorizontal,
+              )
             : const Offstage()),
         Obx(() => buttonWrapper(
               () {
@@ -3759,11 +3767,13 @@ class EdgeThicknessControl extends StatelessWidget {
 class _MinimizedMonitorSwitchButton extends StatelessWidget {
   final String id;
   final FFI ffi;
+  final bool isHorizontal;
 
   const _MinimizedMonitorSwitchButton({
     Key? key,
     required this.id,
     required this.ffi,
+    required this.isHorizontal,
   }) : super(key: key);
 
   @override
@@ -3773,16 +3783,89 @@ class _MinimizedMonitorSwitchButton extends StatelessWidget {
 
     return Obx(() {
       final label = cycle.label;
+      final pi = ffi.ffiModel.pi;
+      final displayCount = pi.displaysCount.value;
       if (!mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMainToolbar) ||
           !mainGetLocalBoolOptionSync(kOptionAllowMonitorSwitchMinToolbar)) {
         return const Offstage();
       }
-      if (cycle.total < 2) return const Offstage();
+      if (displayCount < 2 || cycle.total < 2) return const Offstage();
       final privacyModeState = PrivacyModeState.find(id);
       if (privacyModeState.isNotEmpty &&
           !allowDisplaySwitchInPrivacyMode(
               ffi.ffiModel.pi, privacyModeState.value)) {
         return const Offstage();
+      }
+
+      // Keep direct monitor choices compact and preserve the existing cycle
+      // control for larger display configurations.
+      if (cycle.total == 2) {
+        final selected = CurrentDisplayState.find(id).value;
+        final order = [0, 1]..sort((a, b) {
+            final da = pi.displays[a];
+            final db = pi.displays[b];
+            final primary = isHorizontal
+                ? da.x.compareTo(db.x)
+                : da.y.compareTo(db.y);
+            if (primary != 0) return primary;
+            final secondary = isHorizontal
+                ? da.y.compareTo(db.y)
+                : da.x.compareTo(db.x);
+            return secondary != 0 ? secondary : a.compareTo(b);
+          });
+        return Flex(
+          direction: isHorizontal ? Axis.horizontal : Axis.vertical,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final index in order)
+              Tooltip(
+                message: '${translate('Switch display')} ${index + 1}',
+                child: Semantics(
+                  selected: selected == index,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isHorizontal ? 1 : 0,
+                      vertical: isHorizontal ? 0 : 1,
+                    ),
+                    child: SizedBox(
+                      width: isHorizontal ? 23 : 17,
+                      height: isHorizontal ? 17 : 23,
+                      child: TextButton(
+                        onPressed: () => cycle.select(index),
+                        style: TextButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: selected == index
+                              ? _ToolbarTheme.blueColor
+                              : Theme.of(context).colorScheme.surface,
+                          foregroundColor: selected == index
+                              ? Colors.white
+                              : Theme.of(context).colorScheme.onSurface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(3),
+                            side: BorderSide(
+                              color: _ToolbarTheme.blueColor,
+                              width: 0.8,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          '${index + 1}',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            height: 1,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
       }
 
       return Tooltip(

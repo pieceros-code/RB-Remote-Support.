@@ -40,3 +40,10 @@ an official RustDesk product.
 
 The software is distributed under the applicable
 GNU AGPL v3 license terms.
+
+## RB UI v1.1 test - December 2026
+
+- Updated RB Support branding for Windows application and tray icons.
+- Added direct two-monitor selection to the collapsed toolbar, retaining existing settings and privacy-mode restrictions.
+- No changes to session authorization or security controls.
+- Test-only Windows build branch; no release publication.

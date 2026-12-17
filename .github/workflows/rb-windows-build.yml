@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - rb-support-v1
+      - rb-support-v1.1-test
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ env:
 
 jobs:
   consent:
-    if: github.ref == 'refs/heads/rb-support-v1'
+    if: github.ref == 'refs/heads/rb-support-v1.1-test'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
